@@ -1,0 +1,63 @@
+
+name: Compilar BTC QUANT EA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/BTC_QUANT_EA.mq5'
+      - '.github/workflows/main.yml'
+
+jobs:
+  compile:
+    runs-on: windows-latest
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+
+      - name: Instalar MetaTrader 5
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\mt5setup.exe"
+          $mt5 = "C:\MT5"
+          Invoke-WebRequest `
+            -Uri "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" `
+            -OutFile $installer
+          Start-Process -FilePath $installer `
+            -ArgumentList "/auto /path:$mt5" -Wait
+          $editor = Get-ChildItem $mt5 -Filter metaeditor64.exe -Recurse |
+            Select-Object -First 1
+          if (-not $editor) {
+            throw "No se encontro MetaEditor"
+          }
+          "METAEDITOR=$($editor.FullName)" >> $env:GITHUB_ENV
+
+      - name: Compilar BTC QUANT EA
+        shell: pwsh
+        run: |
+          $source = "$env:GITHUB_WORKSPACE\src\BTC_QUANT_EA.mq5"
+          $dest = "C:\MT5\MQL5\Experts"
+          New-Item -ItemType Directory -Force -Path $dest
+          Copy-Item $source "$dest\BTC_QUANT_EA.mq5"
+          & $env:METAEDITOR /compile:"$dest\BTC_QUANT_EA.mq5" /log
+          Start-Sleep -Seconds 5
+          $log = "$dest\BTC_QUANT_EA.log"
+          if (Test-Path $log) {
+            Get-Content $log
+          } else {
+            throw "No se genero el registro de compilacion"
+          }
+          if (-not (Test-Path "$dest\BTC_QUANT_EA.ex5")) {
+            throw "No se genero el archivo EX5"
+          }
+
+      - name: Guardar resultados
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BTC-QUANT-EA-resultados
+          path: |
+            C:\MT5\MQL5\Experts\BTC_QUANT_EA.ex5
+            C:\MT5\MQL5\Experts\BTC_QUANT_EA.log
+          if-no-files-found: warn
