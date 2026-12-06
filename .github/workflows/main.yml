@@ -8,51 +8,184 @@ on:
       - 'src/BTC_QUANT_EA.mq5'
       - '.github/workflows/main.yml'
 
+permissions:
+  contents: read
+
 jobs:
   compile:
+    name: Compilar en Windows
     runs-on: windows-latest
+    timeout-minutes: 15
 
     steps:
-      - name: Descargar codigo
+      - name: Descargar repositorio
         uses: actions/checkout@v4
+
+      - name: Comprobar archivo fuente
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:GITHUB_WORKSPACE "src\BTC_QUANT_EA.mq5"
+
+          if (!(Test-Path $source)) {
+            throw "No existe src\BTC_QUANT_EA.mq5"
+          }
+
+          Write-Host "Archivo fuente encontrado:"
+          Write-Host $source
 
       - name: Instalar MetaTrader 5
         shell: pwsh
         run: |
-          $installer = "$env:RUNNER_TEMP\mt5setup.exe"
           $mt5 = "C:\MT5"
+          $installer = "$env:RUNNER_TEMP\mt5setup.exe"
+
+          New-Item -ItemType Directory -Force -Path $mt5 | Out-Null
+
           Invoke-WebRequest `
             -Uri "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" `
             -OutFile $installer
-          Start-Process -FilePath $installer `
-            -ArgumentList "/auto /path:$mt5" -Wait
-          $editor = Get-ChildItem $mt5 -Filter metaeditor64.exe -Recurse |
-            Select-Object -First 1
-          if (-not $editor) {
-            throw "No se encontro MetaEditor"
+
+          if (!(Test-Path $installer)) {
+            throw "No se pudo descargar el instalador"
           }
+
+          $install = Start-Process `
+            -FilePath $installer `
+            -ArgumentList "/auto /path:$mt5" `
+            -Wait `
+            -PassThru
+
+          Write-Host "Codigo de instalacion: $($install.ExitCode)"
+
+          $terminal = Get-ChildItem `
+            -Path $mt5 `
+            -Filter "terminal64.exe" `
+            -Recurse `
+            -File `
+            -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+          $editor = Get-ChildItem `
+            -Path $mt5 `
+            -Filter "metaeditor64.exe" `
+            -Recurse `
+            -File `
+            -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+          if (!$terminal) {
+            throw "No se encontro terminal64.exe en C:\MT5"
+          }
+
+          if (!$editor) {
+            throw "No se encontro metaeditor64.exe en C:\MT5"
+          }
+
+          $trade = Get-ChildItem `
+            -Path $mt5 `
+            -Filter "Trade.mqh" `
+            -Recurse `
+            -File `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.FullName -match '\\MQL5\\Include\\Trade\\Trade\.mqh$'
+            } |
+            Select-Object -First 1
+
+          if (!$trade) {
+            throw "No se encontro MQL5\Include\Trade\Trade.mqh. Revisar instalacion."
+          }
+
+          $mql5Root = Split-Path -Parent `
+            (Split-Path -Parent `
+            (Split-Path -Parent $trade.FullName))
+
+          Write-Host "MetaEditor encontrado:"
+          Write-Host $editor.FullName
+
+          Write-Host "Libreria encontrada:"
+          Write-Host $trade.FullName
+
+          Write-Host "Ruta MQL5:"
+          Write-Host $mql5Root
+
           "METAEDITOR=$($editor.FullName)" >> $env:GITHUB_ENV
+          "MQL5ROOT=$mql5Root" >> $env:GITHUB_ENV
 
       - name: Compilar BTC QUANT EA
         shell: pwsh
         run: |
-          $source = "$env:GITHUB_WORKSPACE\src\BTC_QUANT_EA.mq5"
+          $source = Join-Path $env:GITHUB_WORKSPACE "src\BTC_QUANT_EA.mq5"
           $dest = "C:\MT5\MQL5\Experts"
-          New-Item -ItemType Directory -Force -Path $dest
-          Copy-Item $source "$dest\BTC_QUANT_EA.mq5"
-          & $env:METAEDITOR /compile:"$dest\BTC_QUANT_EA.mq5" /log
-          Start-Sleep -Seconds 5
-          $log = "$dest\BTC_QUANT_EA.log"
-          if (Test-Path $log) {
-            Get-Content $log
-          } else {
-            throw "No se genero el registro de compilacion"
-          }
-          if (-not (Test-Path "$dest\BTC_QUANT_EA.ex5")) {
-            throw "No se genero el archivo EX5"
+
+          New-Item `
+            -ItemType Directory `
+            -Force `
+            -Path $dest | Out-Null
+
+          $target = Join-Path $dest "BTC_QUANT_EA.mq5"
+
+          Copy-Item `
+            -Path $source `
+            -Destination $target `
+            -Force
+
+          $log = [System.IO.Path]::ChangeExtension($target, ".log")
+
+          Remove-Item $log -Force -ErrorAction SilentlyContinue
+
+          $editorArgs = @(
+            "/portable"
+            "/compile:`"$target`""
+            "/include:`"$env:MQL5ROOT`""
+            "/log"
+          ) -join " "
+
+          Write-Host "Iniciando MetaEditor..."
+          Write-Host "Fuente: $target"
+          Write-Host "Librerias: $env:MQL5ROOT"
+
+          $process = Start-Process `
+            -FilePath $env:METAEDITOR `
+            -ArgumentList $editorArgs `
+            -Wait `
+            -PassThru
+
+          Write-Host "Codigo de MetaEditor: $($process.ExitCode)"
+
+          if (!(Test-Path $log)) {
+            throw "MetaEditor no genero el archivo de registro"
           }
 
-      - name: Guardar resultados
+          $logText = Get-Content $log -Raw
+
+          Write-Host "===== REGISTRO DE COMPILACION ====="
+          Write-Host $logText
+          Write-Host "===== FIN DEL REGISTRO ====="
+
+          $errorCount = [regex]::Match(
+            $logText,
+            '(?im)^\s*(\d+)\s+errors?\s*,'
+          )
+
+          if ($errorCount.Success -and [int]$errorCount.Groups[1].Value -gt 0) {
+            throw "MetaEditor encontro errores de compilacion"
+          }
+
+          $ex5 = Join-Path $dest "BTC_QUANT_EA.ex5"
+
+          if (!(Test-Path $ex5)) {
+            throw "No se genero BTC_QUANT_EA.ex5. Revisar el registro."
+          }
+
+          if (!$errorCount.Success) {
+            throw "No se pudo verificar el numero de errores en el registro."
+          }
+
+          Write-Host "COMPILACION COMPLETADA: 0 errores."
+          Write-Host "Archivo EX5 generado correctamente."
+
+      - name: Guardar archivos y registros
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -61,3 +194,4 @@ jobs:
             C:\MT5\MQL5\Experts\BTC_QUANT_EA.ex5
             C:\MT5\MQL5\Experts\BTC_QUANT_EA.log
           if-no-files-found: warn
+          retention-days: 7
